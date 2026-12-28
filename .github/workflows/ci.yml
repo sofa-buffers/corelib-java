@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   build-test:
-    name: Build & test (JDK ${{ matrix.java }})
+    name: Test (JDK ${{ matrix.java }})
     runs-on: ubuntu-latest
     # A hung step has to fail fast and name itself: the account's Actions
     # concurrency is 20, so one wedged job holds a slot every other repo in

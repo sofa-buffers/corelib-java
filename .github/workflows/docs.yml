@@ -1,4 +1,4 @@
-name: Javadoc
+name: Docs
 
 on:
   push:
@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build Javadoc
+    name: Build
     runs-on: ubuntu-latest
     # Bound every job: with an Actions concurrency of 20 across the family, a
     # wedged job is a slot everyone else waits on. Javadoc generation is ~17 s,
@@ -50,7 +50,7 @@ jobs:
           path: target/reports/apidocs
 
   deploy:
-    name: Deploy to GitHub Pages
+    name: Deploy
     needs: build
     runs-on: ubuntu-latest
     # ~11 s observed; the Pages deployment is the only step.
