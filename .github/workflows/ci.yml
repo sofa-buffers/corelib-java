@@ -1,6 +1,10 @@
 name: CI
 
 on:
+  # A new compiler, runtime or runner image can break this library without a
+  # commit here, so the whole pipeline also runs every Monday.
+  schedule:
+    - cron: "50 3 * * 1"
   push:
     branches: [main]
   pull_request:
@@ -30,8 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         # Minimum supported release (pom maven.compiler.release) plus the
-        # newer LTS lines.
-        java: ['17', '21', '25']
+        # newer LTS lines, and whatever release is newest.
+        java: ['17', '21', '25', 'latest']
     steps:
       - uses: actions/checkout@v7
 
