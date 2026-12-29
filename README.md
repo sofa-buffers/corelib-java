@@ -414,6 +414,11 @@ it is not part of the codec.
   assembled bytes and raises `INVALID_MSG` if they are malformed. The corelib itself
   never validates a payload it only streams, so a *skipped* string is a pure length
   jump with no per-byte work.
+- **`NaN` has one encoding.** Every `NaN`, whatever its sign or payload, is written as
+  `0x7FC00000` (`fp32`) or `0x7FF8000000000000` (`fp64`) by `writeFp32` / `writeFp64`,
+  for each element of a float array, and for float bytes handed to `writeFixlen`. Every
+  other value keeps its exact bits, `-0.0` and the infinities included. The decoder
+  accepts every `NaN` pattern and delivers a `NaN`.
 - **Decode (`IStream` + `Visitor`).** The caller owns the input bytes, and must keep
   them alive only **for the duration of the `feed` call**: `feed` runs a cursor over
   the array and copies nothing out of it, so the moment it returns the caller may
