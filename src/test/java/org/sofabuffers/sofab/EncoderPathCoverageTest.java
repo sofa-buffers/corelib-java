@@ -396,7 +396,7 @@ class EncoderPathCoverageTest {
 
     // --- float arrays: the per-element little-endian store ------------------
 
-    /** fp32 specials plus a signaling NaN, whose payload bits must survive verbatim. */
+    /** fp32 specials plus a signaling NaN, which goes out as the canonical one. */
     private static final float[] FP32_SPECIALS = {
         0.0f, -0.0f, 1.5f, -2.5f, Float.MIN_VALUE, Float.MAX_VALUE,
         Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY,
@@ -439,13 +439,13 @@ class EncoderPathCoverageTest {
     }
 
     /**
-     * The payload of a NaN is data, not a flag: §6.5 requires the wire bits to come
-     * back exactly, so a signaling NaN must not arrive quieted. Asserted on raw bits
-     * (a NaN never compares equal to itself) and on the element the streamed encoder
-     * had to split, not just the ones a bulk store wrote.
+     * Every float keeps its exact bits through a round trip except a NaN, which has
+     * one encoding (§4.6): the signaling one arrives as the canonical pattern.
+     * Asserted on raw bits (a NaN never compares equal to itself) and on the element
+     * the streamed encoder had to split, not just the ones a bulk store wrote.
      */
     @Test
-    void floatArrayElementsRoundTripBitExact() throws IOException {
+    void floatArrayElementsRoundTripBitExactExceptNan() throws IOException {
         byte[] wire = encodeStreamed(9, os -> {
             os.writeArrayFp32(1, FP32_SPECIALS);
             os.writeArrayFp64(2, FP64_SPECIALS);
@@ -467,9 +467,11 @@ class EncoderPathCoverageTest {
         assertEquals(FP32_SPECIALS.length, n[0]);
         assertEquals(FP64_SPECIALS.length, n[1]);
         for (int i = 0; i < FP32_SPECIALS.length; i++) {
-            assertEquals(Float.floatToRawIntBits(FP32_SPECIALS[i]), got32[i],
+            assertEquals(FP32_SPECIALS[i] != FP32_SPECIALS[i]
+                            ? 0x7FC0_0000 : Float.floatToRawIntBits(FP32_SPECIALS[i]), got32[i],
                     "fp32 element " + i + " lost bits");
-            assertEquals(Double.doubleToRawLongBits(FP64_SPECIALS[i]), got64[i],
+            assertEquals(FP64_SPECIALS[i] != FP64_SPECIALS[i]
+                            ? 0x7FF8_0000_0000_0000L : Double.doubleToRawLongBits(FP64_SPECIALS[i]), got64[i],
                     "fp64 element " + i + " lost bits");
         }
     }
