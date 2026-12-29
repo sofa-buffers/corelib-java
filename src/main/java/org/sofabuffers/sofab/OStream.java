@@ -8,6 +8,7 @@ package org.sofabuffers.sofab;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 
@@ -1180,6 +1181,38 @@ public final class OStream {
     }
 
     /**
+     * Write the header of a float array: id header, element count and the one-byte
+     * {@code fixlen_word} {@code word}.
+     *
+     * <p>§4.8: a fixlen array always carries its fixlen_word (the shared element
+     * subtype/width), even when empty, so an empty fp32 array is distinguishable on the
+     * wire from an empty fp64 array.
+     */
+    private void writeFloatArrayHeader(int id, int count, int word) throws IOException {
+        beginField(id);
+        long header = ((long) id << 3) | T_FIXLENARRAY;
+        int p = offset;
+        // Two varints of at most five bytes and the word; FIELD_ROOM also covers the
+        // scratch bytes of the second one.
+        if (end - p >= FIELD_ROOM) {
+            byte[] b = buffer;
+            if (((header | count) & ~0x7FL) == 0) {
+                // Three bytes, the common case, go out in one store.
+                LE_INT.set(b, p, (int) header | (count << 8) | (word << 16));
+                offset = p + 3;
+                return;
+            }
+            p = putVarint(b, putVarint(b, p, header), count);
+            b[p] = (byte) word;
+            offset = p + 1;
+            return;
+        }
+        writeVarint(header);
+        writeVarint(count);
+        writeVarint(word);
+    }
+
+    /**
      * Whether {@code count} elements of at most {@code maxBytes} varint bytes each
      * are certain to fit in what is left of the buffer, so the element loop can run
      * with no per-element room test and no flush check.
@@ -1390,20 +1423,13 @@ public final class OStream {
      * @throws IOException on buffer overflow or sink failure
      */
     public void writeArrayFp32(int id, float[] data) throws IOException {
-        writeArrayHeader(id, T_FIXLENARRAY, data.length);
-        // §4.8: a fixlen array always carries its fixlen_word (the shared element
-        // subtype/width), even when empty, so an empty fp32 array is
-        // distinguishable on the wire from an empty fp64 array. The payload loop
-        // simply runs zero times when the array is empty.
-        writeVarint((4L << 3) | FixlenType.FP32.raw());
+        writeFloatArrayHeader(id, data.length, (4 << 3) | FixlenType.FP32.raw());
         int p = offset;
         int n = data.length;
         if ((long) end - p >= (long) n * 4) {
             // The whole payload fits: no element can overflow, so run a tight loop
             // with no per-element room check or flush test.
-            if (n < PAIR_MIN || !storeIfNoNan(buffer, p, data)) {
-                storeCanonical(buffer, p, data, 0, n);
-            }
+            storeFloats(buffer, p, data, 0, n);
             offset = p + n * 4;
             return;
         }
@@ -1419,101 +1445,86 @@ public final class OStream {
      * @throws IOException on buffer overflow or sink failure
      */
     public void writeArrayFp64(int id, double[] data) throws IOException {
-        writeArrayHeader(id, T_FIXLENARRAY, data.length);
-        // §4.8: a fixlen array always carries its fixlen_word (the shared element
-        // subtype/width), even when empty, so an empty fp64 array is
-        // distinguishable on the wire from an empty fp32 array. The payload loop
-        // simply runs zero times when the array is empty.
-        writeVarint((8L << 3) | FixlenType.FP64.raw());
+        writeFloatArrayHeader(id, data.length, (8 << 3) | FixlenType.FP64.raw());
         int p = offset;
         int n = data.length;
         if ((long) end - p >= (long) n * 8) {
             // The whole payload fits: no element can overflow, so run a tight loop
             // with no per-element room check or flush test.
-            if (n < PAIR_MIN || !storeIfNoNan(buffer, p, data)) {
-                storeCanonical(buffer, p, data, 0, n);
-            }
+            storeFloats(buffer, p, data, 0, n);
             offset = p + n * 8;
             return;
         }
         streamFloats(data);
     }
 
-    /**
-     * Elements from which a float array is stored by
-     * {@link #storeIfNoNan(byte[], int, float[])}: below that, testing each element is
-     * the cheapest way.
-     */
+    /** Elements from which a test per pair is cheaper than a test per element. */
     private static final int PAIR_MIN = 8;
 
-    /** Elements from which four running sums are cheaper than one test per pair. */
+    /** Elements from which copying an {@code fp32} array in one go is cheaper. */
+    private static final int COPY_MIN = 256;
+
+    /** Elements from which four running sums are cheaper than a test per pair. */
     private static final int SUM_MIN = 80;
 
     /**
-     * Elements from which an {@code fp32} array is copied first and scanned afterwards.
-     * The two loops pay off only once they are long enough to run in vector registers
-     * most of the time.
+     * Elements of a long array tested for a {@code NaN} at a time: a {@code NaN} costs a
+     * second look at its own block only.
      */
-    private static final int SCAN_MIN = 320;
+    private static final int NAN_BLOCK = 256;
 
     /**
-     * Store the whole array into {@code b} at {@code p} with its raw bits, and report
-     * whether it is known to be free of {@code NaN}; if it is not, the caller stores it
-     * again with {@link #storeCanonical(byte[], int, float[], int, int)}. The caller has
-     * checked the room.
-     *
-     * <p>Short and middling arrays are tested by adding elements up: a sum that a
-     * {@code NaN} went into is a {@code NaN}, and Java's floating-point arithmetic is
-     * strict, so no compiler may drop that. It can be a {@code NaN} without one in the
-     * array (infinities of both signs), which costs a second pass that writes the same
-     * bytes. One addition is far cheaper than a test of the bits.
+     * Store {@code n} elements of {@code data} from {@code from} on into {@code b} at
+     * {@code p}, each {@code NaN} as the canonical one. The caller has checked the room.
      */
-    private static boolean storeIfNoNan(byte[] b, int p, float[] data) {
-        int n = data.length;
-        return n < SUM_MIN ? storePairs(b, p, data)
-                : n < SCAN_MIN ? storeSummed(b, p, data) : storeScanned(b, p, data);
-    }
-
-    /** The {@code fp64} twin of {@link #storeIfNoNan(byte[], int, float[])}. */
-    private static boolean storeIfNoNan(byte[] b, int p, double[] data) {
-        return data.length < SUM_MIN ? storePairs(b, p, data) : storeSummed(b, p, data);
-    }
-
-    /**
-     * {@link #storeIfNoNan(byte[], int, float[])} for a short array: one sum and one
-     * test for every two elements, giving up at the first {@code NaN}.
-     */
-    private static boolean storePairs(byte[] b, int p, float[] data) {
-        int n = data.length;
-        for (int i = 0; i < n - 1; i += 2) {
-            float v0 = data[i];
-            float v1 = data[i + 1];
-            if (Float.isNaN(v0 + v1)) {
-                return false;
+    private static void storeFloats(byte[] b, int p, float[] data, int from, int n) {
+        if (n >= COPY_MIN) {
+            storeCopied(b, p, data, from, n);
+            return;
+        }
+        if (n >= SUM_MIN) {
+            storeSummed(b, p, data, from, n);
+            return;
+        }
+        int i = from;
+        int to = from + n;
+        if (n >= PAIR_MIN) {
+            // One addition and one test for two elements: a sum that a NaN went into
+            // is a NaN. Infinities of both signs give one too, which only means that
+            // the two elements are tested again.
+            for (; i < to - 1; i += 2) {
+                float v0 = data[i];
+                float v1 = data[i + 1];
+                if (Float.isNaN(v0 + v1)) {
+                    LE_INT.set(b, p, Float.floatToIntBits(v0));
+                    LE_INT.set(b, p + 4, Float.floatToIntBits(v1));
+                } else {
+                    LE_INT.set(b, p, Float.floatToRawIntBits(v0));
+                    LE_INT.set(b, p + 4, Float.floatToRawIntBits(v1));
+                }
+                p += 8;
             }
-            LE_INT.set(b, p, Float.floatToRawIntBits(v0));
-            LE_INT.set(b, p + 4, Float.floatToRawIntBits(v1));
-            p += 8;
         }
-        if ((n & 1) != 0) {
-            LE_INT.set(b, p, Float.floatToIntBits(data[n - 1]));
+        for (; i < to; i++) {
+            LE_INT.set(b, p, Float.floatToIntBits(data[i]));
+            p += 4;
         }
-        return true;
     }
 
     /**
-     * {@link #storeIfNoNan(byte[], int, float[])} for an array of middling length, and
-     * for a long {@code fp64} one: four sums over the whole array and a single test at
-     * the end. The sums are independent, so the additions do not wait for each other.
+     * {@link #storeFloats(byte[], int, float[], int, int)} for one run of middling length:
+     * four sums over the run and a single test at the end. The sums are independent, so
+     * the additions do not wait for each other.
      */
-    private static boolean storeSummed(byte[] b, int p, float[] data) {
+    private static void storeSummed(byte[] b, int p, float[] data, int from, int n) {
         float s0 = 0;
         float s1 = 0;
         float s2 = 0;
         float s3 = 0;
-        int n = data.length;
-        int i = 0;
-        for (; i < n - 3; i += 4) {
+        int q = p;
+        int i = from;
+        int to = from + n;
+        for (; i < to - 3; i += 4) {
             float v0 = data[i];
             float v1 = data[i + 1];
             float v2 = data[i + 2];
@@ -1522,43 +1533,68 @@ public final class OStream {
             s1 += v1;
             s2 += v2;
             s3 += v3;
-            LE_INT.set(b, p, Float.floatToRawIntBits(v0));
-            LE_INT.set(b, p + 4, Float.floatToRawIntBits(v1));
-            LE_INT.set(b, p + 8, Float.floatToRawIntBits(v2));
-            LE_INT.set(b, p + 12, Float.floatToRawIntBits(v3));
-            p += 16;
+            LE_INT.set(b, q, Float.floatToRawIntBits(v0));
+            LE_INT.set(b, q + 4, Float.floatToRawIntBits(v1));
+            LE_INT.set(b, q + 8, Float.floatToRawIntBits(v2));
+            LE_INT.set(b, q + 12, Float.floatToRawIntBits(v3));
+            q += 16;
         }
-        for (; i < n; i++) {
+        for (; i < to; i++) {
             float v = data[i];
             s0 += v;
-            LE_INT.set(b, p, Float.floatToRawIntBits(v));
-            p += 4;
+            LE_INT.set(b, q, Float.floatToRawIntBits(v));
+            q += 4;
         }
-        return !Float.isNaN((s0 + s1) + (s2 + s3));
+        if (Float.isNaN((s0 + s1) + (s2 + s3))) {
+            for (int k = 0; k < n; k++) {
+                if (Float.isNaN(data[from + k])) {
+                    LE_INT.set(b, p + k * 4, FP32_NAN);
+                }
+            }
+        }
     }
+
+    /**
+     * {@link #storeFloats(byte[], int, float[], int, int)} for a long run: copy it in one
+     * go, then test it block by block and store again only the {@code NaN} elements.
+     *
+     * <p>A buffer view is the only way Java offers to copy a {@code float[]} into a
+     * {@code byte[]} in one go. It holds no payload and costs the same for every length.
+     */
+    private static void storeCopied(byte[] b, int p, float[] data, int from, int n) {
+        ByteBuffer.wrap(b, p, n * 4).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                .put(data, from, n);
+        for (int i = 0; i < n; i += NAN_BLOCK) {
+            int len = Math.min(NAN_BLOCK, n - i);
+            if (anyNan(b, p + i * 4, len)) {
+                for (int k = i; k < i + len; k++) {
+                    if (Float.isNaN(data[from + k])) {
+                        LE_INT.set(b, p + k * 4, FP32_NAN);
+                    }
+                }
+            }
+        }
+    }
+
+    /** The one {@code NaN} written for {@code fp32}. */
+    private static final int FP32_NAN = 0x7FC0_0000;
+
+    /** The one {@code NaN} written for {@code fp64}. */
+    private static final long FP64_NAN = 0x7FF8_0000_0000_0000L;
 
     /** The sign bits of the two {@code fp32} values in an eight-byte word. */
     private static final long FP32_SIGNS = 0x8000_0000_8000_0000L;
 
     /**
-     * {@link #storeIfNoNan(byte[], int, float[])} for a long array: copy it, then look
-     * through the copy two elements at a time.
+     * Whether one of the {@code n} {@code fp32} values stored at {@code p} is a
+     * {@code NaN}.
      *
      * <p>A {@code NaN} is a pattern above the one of infinity once the sign is
      * cleared, so adding {@code 0x007FFFFF} carries into the sign bit for a
-     * {@code NaN} and for nothing else. The results are collected without an early
-     * exit, which lets the JIT vectorize that loop. For {@code fp64} there is no such
-     * method: with one element per word the sums are the cheaper way.
+     * {@code NaN} and for nothing else. Two elements are tested at a time, and the
+     * results are collected without an early exit, which lets the JIT vectorize the
+     * loop.
      */
-    private static boolean storeScanned(byte[] b, int p, float[] data) {
-        int n = data.length;
-        for (int i = 0; i < n; i++) {
-            LE_INT.set(b, p + i * 4, Float.floatToRawIntBits(data[i]));
-        }
-        return !anyNan(b, p, n);
-    }
-
-    /** Whether one of the {@code n} {@code fp32} values stored at {@code p} is a {@code NaN}. */
     private static boolean anyNan(byte[] b, int p, int n) {
         // An odd last element is in no word; the zero high half stays below the bit.
         long seen = (n & 1) == 0 ? 0
@@ -1571,17 +1607,6 @@ public final class OStream {
     }
 
     /**
-     * Store the elements {@code [from, to)} into {@code b} at {@code p}, each
-     * {@code NaN} as the canonical one. The caller has checked the room.
-     */
-    private static void storeCanonical(byte[] b, int p, float[] data, int from, int to) {
-        for (int i = from; i < to; i++) {
-            LE_INT.set(b, p, Float.floatToIntBits(data[i]));
-            p += 4;
-        }
-    }
-
-    /**
      * Write an array payload that does not fit what is left of the buffer, as runs of
      * whole elements with one room check each, and byte by byte the element that
      * straddles the buffer end.
@@ -1591,7 +1616,7 @@ public final class OStream {
         while (i < data.length) {
             int p = offset;
             int run = Math.min(data.length - i, (end - p) >> 2);
-            storeCanonical(buffer, p, data, i, i + run);
+            storeFloats(buffer, p, data, i, run);
             offset = p + run * 4;
             i += run;
             if (i < data.length) {
@@ -1600,34 +1625,50 @@ public final class OStream {
         }
     }
 
-    /** The {@code fp64} twin of {@link #storePairs(byte[], int, float[])}. */
-    private static boolean storePairs(byte[] b, int p, double[] data) {
-        int n = data.length;
-        for (int i = 0; i < n - 1; i += 2) {
-            double v0 = data[i];
-            double v1 = data[i + 1];
-            if (Double.isNaN(v0 + v1)) {
-                return false;
+    /** The {@code fp64} twin of {@link #storeFloats(byte[], int, float[], int, int)}. */
+    private static void storeFloats(byte[] b, int p, double[] data, int from, int n) {
+        if (n >= SUM_MIN) {
+            for (int i = 0; i < n; i += NAN_BLOCK) {
+                storeSummed(b, p + i * 8, data, from + i, Math.min(NAN_BLOCK, n - i));
             }
-            LE_LONG.set(b, p, Double.doubleToRawLongBits(v0));
-            LE_LONG.set(b, p + 8, Double.doubleToRawLongBits(v1));
-            p += 16;
+            return;
         }
-        if ((n & 1) != 0) {
-            LE_LONG.set(b, p, Double.doubleToLongBits(data[n - 1]));
+        int i = from;
+        int to = from + n;
+        if (n >= PAIR_MIN) {
+            for (; i < to - 1; i += 2) {
+                double v0 = data[i];
+                double v1 = data[i + 1];
+                if (Double.isNaN(v0 + v1)) {
+                    LE_LONG.set(b, p, Double.doubleToLongBits(v0));
+                    LE_LONG.set(b, p + 8, Double.doubleToLongBits(v1));
+                } else {
+                    LE_LONG.set(b, p, Double.doubleToRawLongBits(v0));
+                    LE_LONG.set(b, p + 8, Double.doubleToRawLongBits(v1));
+                }
+                p += 16;
+            }
         }
-        return true;
+        for (; i < to; i++) {
+            LE_LONG.set(b, p, Double.doubleToLongBits(data[i]));
+            p += 8;
+        }
     }
 
-    /** The {@code fp64} twin of {@link #storeSummed(byte[], int, float[])}. */
-    private static boolean storeSummed(byte[] b, int p, double[] data) {
+    /**
+     * The {@code fp64} twin of {@link #storeSummed(byte[], int, float[], int, int)}, also
+     * used block by block for a long run: with one element per word this is cheaper than a
+     * copy and a test of the bits.
+     */
+    private static void storeSummed(byte[] b, int p, double[] data, int from, int n) {
         double s0 = 0;
         double s1 = 0;
         double s2 = 0;
         double s3 = 0;
-        int n = data.length;
-        int i = 0;
-        for (; i < n - 3; i += 4) {
+        int q = p;
+        int i = from;
+        int to = from + n;
+        for (; i < to - 3; i += 4) {
             double v0 = data[i];
             double v1 = data[i + 1];
             double v2 = data[i + 2];
@@ -1636,26 +1677,24 @@ public final class OStream {
             s1 += v1;
             s2 += v2;
             s3 += v3;
-            LE_LONG.set(b, p, Double.doubleToRawLongBits(v0));
-            LE_LONG.set(b, p + 8, Double.doubleToRawLongBits(v1));
-            LE_LONG.set(b, p + 16, Double.doubleToRawLongBits(v2));
-            LE_LONG.set(b, p + 24, Double.doubleToRawLongBits(v3));
-            p += 32;
+            LE_LONG.set(b, q, Double.doubleToRawLongBits(v0));
+            LE_LONG.set(b, q + 8, Double.doubleToRawLongBits(v1));
+            LE_LONG.set(b, q + 16, Double.doubleToRawLongBits(v2));
+            LE_LONG.set(b, q + 24, Double.doubleToRawLongBits(v3));
+            q += 32;
         }
-        for (; i < n; i++) {
+        for (; i < to; i++) {
             double v = data[i];
             s0 += v;
-            LE_LONG.set(b, p, Double.doubleToRawLongBits(v));
-            p += 8;
+            LE_LONG.set(b, q, Double.doubleToRawLongBits(v));
+            q += 8;
         }
-        return !Double.isNaN((s0 + s1) + (s2 + s3));
-    }
-
-    /** The {@code fp64} twin of {@link #storeCanonical(byte[], int, float[], int, int)}. */
-    private static void storeCanonical(byte[] b, int p, double[] data, int from, int to) {
-        for (int i = from; i < to; i++) {
-            LE_LONG.set(b, p, Double.doubleToLongBits(data[i]));
-            p += 8;
+        if (Double.isNaN((s0 + s1) + (s2 + s3))) {
+            for (int k = 0; k < n; k++) {
+                if (Double.isNaN(data[from + k])) {
+                    LE_LONG.set(b, p + k * 8, FP64_NAN);
+                }
+            }
         }
     }
 
@@ -1665,7 +1704,7 @@ public final class OStream {
         while (i < data.length) {
             int p = offset;
             int run = Math.min(data.length - i, (end - p) >> 3);
-            storeCanonical(buffer, p, data, i, i + run);
+            storeFloats(buffer, p, data, i, run);
             offset = p + run * 8;
             i += run;
             if (i < data.length) {

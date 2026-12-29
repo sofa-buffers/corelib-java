@@ -54,11 +54,8 @@ class ResetCoversEveryFieldTest {
      */
     private static final Set<String> OSTREAM_RETAINED = Set.of("pending");
 
-    /**
-     * {@code acc} carries the bytes of a float split across feeds. Only its first
-     * {@code accLen} bytes are ever read, and {@link IStream#reset} clears that.
-     */
-    private static final Set<String> ISTREAM_RETAINED = Set.of("acc");
+    /** A decoder holds no allocation of its own. */
+    private static final Set<String> ISTREAM_RETAINED = Set.of();
 
     // --- the guard ----------------------------------------------------------
 
@@ -210,6 +207,12 @@ class ResetCoversEveryFieldTest {
         }
         if (t == short[].class) {
             return new short[] {0x5A};
+        }
+        if (t == float[].class) {
+            return new float[] {0x5A};
+        }
+        if (t == double[].class) {
+            return new double[] {0x5A};
         }
         if (t.isEnum()) {
             for (Object constant : t.getEnumConstants()) {

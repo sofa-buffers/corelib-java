@@ -165,8 +165,8 @@ class CanonicalNanTest {
     /** One NaN at any position of an array, long or short, changes that element only. */
     @Test
     void aNanIsFoundAtEveryPosition() throws IOException {
-        for (int n : new int[] { 1, 5, 8, 9, 79, 80, 81, 1000, 1001 }) {
-            for (int at = 0; at < n; at += n < 1000 ? 1 : 125) {
+        for (int n : new int[] { 1, 5, 7, 8, 9, 79, 80, 81, 127, 128, 129, 255, 256, 257, 1001 }) {
+            for (int at = 0; at < n; at = nextPosition(at, n)) {
                 float[] f32 = new float[n];
                 double[] f64 = new double[n];
                 ByteBuffer w32 = ByteBuffer.allocate(4 * n).order(ByteOrder.LITTLE_ENDIAN);
@@ -188,13 +188,49 @@ class CanonicalNanTest {
         }
     }
 
+    /** Every position of a short array; of a long one the block borders and the ends. */
+    private static int nextPosition(int at, int n) {
+        if (n < 100 || at % 256 < 2 || at % 256 >= 254 || at >= n - 3) {
+            return at + 1;
+        }
+        return Math.min(at + 63, Math.min(at / 256 * 256 + 254, n - 2));
+    }
+
+    /**
+     * Many lengths and all kinds of values, a {@code NaN} in every block of the
+     * long ones: each element comes out as the element alone would.
+     */
+    @Test
+    void everyLengthEncodesLikeItsElements() throws IOException {
+        for (int n = 0; n <= 600; n++) {
+            float[] f32 = new float[n];
+            double[] f64 = new double[n];
+            ByteBuffer w32 = ByteBuffer.allocate(4 * n).order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer w64 = ByteBuffer.allocate(8 * n).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < n; i++) {
+                int[] p32 = FP32[(i * 7 + n) % FP32.length];
+                long[] p64 = FP64[(i * 7 + n) % FP64.length];
+                f32[i] = Float.intBitsToFloat(p32[0]);
+                f64[i] = Double.longBitsToDouble(p64[0]);
+                w32.putInt(p32[1]);
+                w64.putLong(p64[1]);
+            }
+            for (int size : new int[] { 1500, 9000 }) {
+                assertArrayEquals(w32.array(),
+                        tail(4 * n, encode(size, os -> os.writeArrayFp32(1, f32))), "fp32 x" + n);
+                assertArrayEquals(w64.array(),
+                        tail(8 * n, encode(size, os -> os.writeArrayFp64(1, f64))), "fp64 x" + n);
+            }
+        }
+    }
+
     /**
      * A sum of these values is a {@code NaN} although none of them is one: the encoder
      * may look twice, but the bits stay.
      */
     @Test
     void infinitiesOfBothSignsKeepTheirBits() throws IOException {
-        for (int n : new int[] { 5, 8, 79, 80, 301, 1001 }) {
+        for (int n : new int[] { 5, 8, 79, 80, 127, 128, 301, 1001 }) {
             checkWithoutNan(n);
         }
     }

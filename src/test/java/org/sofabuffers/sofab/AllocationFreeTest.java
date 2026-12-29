@@ -42,6 +42,7 @@
 package org.sofabuffers.sofab;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
@@ -248,6 +249,49 @@ class AllocationFreeTest {
         assertEquals(forSmall, forLarge, "a 16000-byte blob cost the decoder " + forLarge
                 + " bytes against " + forSmall + " for a 16-byte one: the wire is sizing an "
                 + "allocation (§6.6)");
+    }
+
+    /**
+     * The one allocation after construction: two buffer views for each long float array
+     * (README, <i>Memory handling</i>). They are handles, so an array eight times as
+     * long costs no more, and an array below the copy threshold costs nothing.
+     */
+    @Test
+    void aLongFloatArrayCostsTwoViewsWhateverItsLength() throws IOException {
+        byte[] buf = new byte[80_000];
+        OStream os = new OStream(buf);
+        IStream is = new IStream();
+        float[] f32 = new float[8_000];
+        double[] f64 = new double[8_000];
+        Visitor sink = new Visitor() {
+            @Override
+            public Object arrayBulk(int id, ArrayKind kind, int count) {
+                return kind == ArrayKind.FP32 ? f32 : f64;
+            }
+        };
+        for (int n : new int[] { 60, 1_000, 8_000 }) {
+            float[] v32 = new float[n];
+            double[] v64 = new double[n];
+            Body body = window -> {
+                for (int i = 0; i < 500; i++) {
+                    os.reset(buf);
+                    os.writeArrayFp32(1, v32);
+                    is.reset();
+                    is.feed(buf, 0, os.bytesUsed(), sink);
+                    os.reset(buf);
+                    os.writeArrayFp64(1, v64);
+                    is.reset();
+                    is.feed(buf, 0, os.bytesUsed(), sink);
+                }
+            };
+            for (int i = 0; i < 20; i++) {
+                body.run(0);
+            }
+            long perRound = leastAllocatedOver(body) / 500;
+            // fp32 written, fp32 read and fp64 read, two views of at most 80 bytes each.
+            long limit = n < 64 ? 0 : 3 * 2 * 80;
+            assertTrue(perRound <= limit, n + " elements cost " + perRound + " bytes, over " + limit);
+        }
     }
 
     // --- fixtures ------------------------------------------------------------

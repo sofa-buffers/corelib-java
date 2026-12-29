@@ -1,5 +1,6 @@
 /*
- * SofaBuffers Java - the bulk offer for integer arrays (Visitor.arrayBulk).
+ * SofaBuffers Java - the bulk offer for arrays (Visitor.arrayBulk). The float
+ * arrays have their own suite, ArrayBulkFloatTest.
  *
  * The offer is a fast path, so the first thing worth asserting about it is that
  * it is INVISIBLE: a visitor that takes it must end up with exactly the values a
@@ -422,18 +423,6 @@ class ArrayBulkTest {
 
         assertEquals(0, bulk.offers, "nothing to fill");
         assertEquals(0, bulk.ends);
-    }
-
-    @Test
-    void anFpArrayIsNeverOffered() throws IOException {
-        byte[] msg = encode(os -> {
-            os.writeArrayFp32(5, new float[] {1f, 2f, 3f});
-            os.writeArrayFp64(6, new double[] {1d, 2d});
-        });
-        Bulk bulk = new Bulk();
-        new IStream().feed(msg, bulk);
-
-        assertEquals(0, bulk.offers, "the offer is long-backed: integer arrays only");
     }
 
     // --- a destination too short is REFUSED (CORELIB_PLAN §6.6.3) -----------

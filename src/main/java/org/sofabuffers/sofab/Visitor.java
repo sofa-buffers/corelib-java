@@ -159,21 +159,23 @@ public interface Visitor {
     }
 
     /**
-     * Offer to take an <b>integer</b> array's elements in bulk instead of one call
-     * at a time. Asked once per array, immediately after {@link #arrayBegin} and
-     * before any element, for {@link ArrayKind#UNSIGNED} and
-     * {@link ArrayKind#SIGNED} arrays with at least one element.
+     * Offer to take an array's elements in bulk instead of one call at a time. Asked
+     * once per array, immediately after {@link #arrayBegin} and before any element,
+     * for every array with at least one element.
      *
-     * <p>Return a {@code byte[]}, {@code short[]}, {@code int[]} or {@code long[]}
-     * of <b>at least {@code count}</b> elements and the decoder writes straight into
+     * <p>For an integer array, return a {@code byte[]}, {@code short[]}, {@code int[]}
+     * or {@code long[]}, for an {@link ArrayKind#FP32} array a {@code float[]} and for
+     * an {@link ArrayKind#FP64} array a {@code double[]}, each
+     * of <b>at least {@code count}</b> elements, and the decoder writes straight into
      * {@code [0, count)} — already ZigZag-decoded for a signed array, exactly the
      * values {@link #signed} would have delivered — with no per-element callback at
      * all, then calls {@link #arrayBulkEnd}. Return {@code null}, the default, or
      * any other type, and the offer is <b>declined</b>: nothing was handed over, so
-     * the elements arrive through {@link #unsigned} / {@link #signed} as before.
+     * the elements arrive through {@link #unsigned} / {@link #signed} / {@link #fp32} /
+     * {@link #fp64} as before.
      *
-     * <p><b>A destination too short is refused, not declined.</b> Hand back one of
-     * the four array types with fewer than {@code count} elements and the decode
+     * <p><b>A destination too short is refused, not declined.</b> Hand back an
+     * array of a matching type with fewer than {@code count} elements and the decode
      * fails with {@link SofabError#ARGUMENT} (CORELIB_PLAN §6.6.3: the codec
      * refuses a destination too short rather than growing it). It is neither
      * {@link SofabError#INVALID_MSG} — the message is well-formed and decodes for a
@@ -185,7 +187,7 @@ public interface Visitor {
      * visitor that overrides only this method, since every other one is a
      * {@code default} no-op.
      *
-     * <p><b>The array's width is a bound.</b> Handing back a narrower array than
+     * <p><b>An integer array's width is a bound.</b> Handing back a narrower array than
      * {@code long[]} says the elements are declared that wide, so a value that does
      * not fit it is malformed input and the decode fails with
      * {@link SofabError#INVALID_MSG} — zero-extended against the width for an
@@ -194,9 +196,9 @@ public interface Visitor {
      * narrow array at all: the check and the narrowing happen in the same pass that
      * decodes, instead of a second one afterwards.
      *
-     * <p>The return type is {@code Object} rather than four overloads because the
+     * <p>The return type is {@code Object} rather than one overload per type because the
      * decoder must resolve the destination in ONE virtual call per array — asking
-     * four times, three of them for null, costs more than the pass it saves.
+     * once per type costs more than the pass it saves.
      *
      * <p>This exists because {@code count} is the one thing the consumer is told
      * before the elements arrive: a destination sized from it needs no per-element
@@ -210,7 +212,7 @@ public interface Visitor {
      * oversized claim becomes an up-front allocation.
      *
      * @param id    field id
-     * @param kind  {@link ArrayKind#UNSIGNED} or {@link ArrayKind#SIGNED}
+     * @param kind  element category, as in {@link #arrayBegin}
      * @param count number of elements the wire announced
      * @return destination of at least {@code count} elements, or null for
      *         per-element delivery
