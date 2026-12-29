@@ -349,15 +349,27 @@ a matrix **row's own element count**.
 
 **No wire value decides an allocation in the codec.** `OStream` and `IStream`
 allocate exactly once, in their constructors: the object itself and its
-fixed-size working state — the eight-byte landing zone for a float split across
+fixed-size working state — the eight-byte carry for a float split across
 feeds, and the `MAX_DEPTH`-wide run of held-back sequence headers (1032 bytes per
 encoder). Every size comes from a constant of the format, never from a count or
 a length on the wire. After construction `write`, `feed` and `flush` allocate
-nothing at all, and there is no library-owned accumulator for a chunk-straddling
+nothing, with the one exception below, and there is no library-owned accumulator for a chunk-straddling
 field: each piece is passed through to the visitor as it arrives.
 `AllocationFreeTest` measures it. Holding one encoder or decoder and re-arming it
 with `reset` costs that construction once instead of once per message; the
 one-shot `OStream.overScratch` helper already keeps one per thread.
+
+The exception is two buffer views (a `ByteBuffer` and the `FloatBuffer` or
+`DoubleBuffer` over it, about 110 bytes together) per long float array, because Java
+copies between a `byte[]` and a `float[]` or `double[]` in one go only through them:
+
+| Where | From |
+|---|---|
+| `OStream.writeArrayFp32` | 256 elements in one run |
+| `IStream`, fp32 or fp64 array taken through `Visitor.arrayBulk` | 64 elements per chunk |
+
+The views hold no message bytes and cost the same for every length. The JIT often
+removes them altogether.
 
 The storage every decoded field lands in comes from the caller — the destination
 a visitor hands back, or the visitor's own fields. The library ships a **static

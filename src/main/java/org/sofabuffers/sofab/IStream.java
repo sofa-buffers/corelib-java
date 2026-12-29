@@ -8,6 +8,7 @@ package org.sofabuffers.sofab;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 import static org.sofabuffers.sofab.WireFormat.ARRAY_MAX;
@@ -138,6 +139,9 @@ public final class IStream {
     private static final int F_FP64 = 0x1;
     private static final int F_STRING = 0x2;
     private static final int F_BLOB = 0x3;
+    /** The {@code fixlen_word} of every valid fp32 and fp64 value: width and subtype. */
+    private static final int FP32_WORD = (4 << 3) | F_FP32;
+    private static final int FP64_WORD = (8 << 3) | F_FP64;
 
     /**
      * Little-endian views over a {@code byte[]}. A float payload is four or eight
@@ -202,19 +206,16 @@ public final class IStream {
     private int fixlenTotal;
     private int fixlenRemaining;
     /**
-     * Carry buffer for a float payload split across feeds. Eight bytes — the
-     * widest fixlen value — <b>sized at construction</b>, never afterwards:
-     * CORELIB_PLAN §6.6 permits this landing zone as bounded working state
-     * precisely because a constant of that document caps it, and requires it to
-     * be sized "to its full extent when the codec is constructed", so no
-     * allocation happens on a {@code feed} path.
+     * The first {@link #accLen} bytes of a float payload split across feeds, first byte
+     * lowest and the rest zero. A {@code long} holds the widest one, so the decoder
+     * needs no array for it, neither at construction nor on a {@code feed} path.
      */
-    private final byte[] acc = new byte[8];
+    private long acc;
     private int accLen;
 
     /**
      * Destination of an accepted {@link Visitor#arrayBulk} offer. {@link #bulkW}
-     * says which of the four is live -- W_NONE when the elements go through the
+     * says which of the six is live -- W_NONE when the elements go through the
      * per-element callbacks instead -- and it is resolved ONCE per array, so the
      * element loops branch on a hoisted local rather than a type test. Live only
      * between the offer and {@link Visitor#arrayBulkEnd}, so the fill also survives
@@ -226,15 +227,22 @@ public final class IStream {
     private short[] bulkS;
     private int[] bulkI;
     private long[] bulkL;
+    private float[] bulkF;
+    private double[] bulkD;
     private int bulkW;
     private int bulkAt;
 
-    /** {@link #bulkW} values: no offer taken, then the four destination widths. */
+    /** {@link #bulkW} values: no offer taken, then the six destination types. */
     private static final int W_NONE = 0;
     private static final int W_BYTE8 = 1;
     private static final int W_SHORT16 = 2;
     private static final int W_INT32 = 3;
     private static final int W_LONG64 = 4;
+    private static final int W_FP32 = 5;
+    private static final int W_FP64 = 6;
+
+    /** Elements from which one block copy is cheaper than a load per float element. */
+    private static final int COPY_MIN = 64;
 
     // sequence nesting depth (for balanced start/end validation)
     private long depth;
@@ -281,8 +289,8 @@ public final class IStream {
      * Create a fresh decoder ready to accept a new message.
      *
      * <p>This is the one moment a decoder allocates (CORELIB_PLAN §6.6): the
-     * object itself and the eight-byte {@link #acc} landing zone. {@link #feed}
-     * and everything it reaches allocate nothing.
+     * object itself. {@link #feed} and everything it reaches allocate nothing but the
+     * buffer views of {@link #loadFp32}.
      */
     public IStream() {
     }
@@ -302,10 +310,7 @@ public final class IStream {
      * is terminal (CORELIB_PLAN §5.2), so until this call {@link #feed} decodes
      * nothing and keeps re-throwing the rejection.
      *
-     * <p>{@link #acc} keeps its allocation — it is sized once at construction and
-     * never re-made — and only its first {@code accLen} bytes are ever read,
-     * which is zeroed here.
-     * Everything else this class declares is restored, and
+     * <p>Everything this class declares is restored, and
      * {@code ResetCoversEveryFieldTest} holds that to every field added later.
      */
     public void reset() {
@@ -321,11 +326,14 @@ public final class IStream {
         fixlenSubtype = F_FP32;
         fixlenTotal = 0;
         fixlenRemaining = 0;
+        acc = 0;
         accLen = 0;
         bulkB = null;
         bulkS = null;
         bulkI = null;
         bulkL = null;
+        bulkF = null;
+        bulkD = null;
         bulkW = W_NONE;
         bulkAt = 0;
         depth = 0;
@@ -604,6 +612,24 @@ public final class IStream {
                 i = p;
                 continue;
             }
+            if (wireType == T_FIXLEN && end - p >= 9) {
+                // A float with its one-byte fixlen_word and its payload at hand, the
+                // case fastFixlenScalar also handles: delivered here because the call
+                // costs as much as the field. Any other word goes on below.
+                int word = data[p];
+                if (word == FP32_WORD) {
+                    visitor.fixlenBegin(fieldId, FixlenType.FP32, 4);
+                    visitor.fp32(fieldId, Float.intBitsToFloat((int) LE_INT.get(data, p + 1)));
+                    i = p + 5;
+                    continue;
+                }
+                if (word == FP64_WORD) {
+                    visitor.fixlenBegin(fieldId, FixlenType.FP64, 8);
+                    visitor.fp64(fieldId, Double.longBitsToDouble((long) LE_LONG.get(data, p + 1)));
+                    i = p + 9;
+                    continue;
+                }
+            }
             i = fastCompound(data, p, end, visitor, wireType);
         }
     }
@@ -663,7 +689,8 @@ public final class IStream {
                     break;
                 case S_FIXLEN_VAL:
                     if (accLen == 0) {
-                        return fixlenElements(data, p, end, visitor, fixlenTotal);
+                        return bulkW == W_NONE ? fixlenElements(data, p, end, visitor, fixlenTotal)
+                                               : bulkFloats(data, p, end, visitor, fixlenTotal);
                     }
                     break;
                 default:
@@ -1170,7 +1197,8 @@ public final class IStream {
         // is what lets a visitor skip a field whose subtype contradicts its schema
         // without judging the count against a bound that does not apply to it.
         arrayBeginFixlen(size == 4 ? ArrayKind.FP32 : ArrayKind.FP64, visitor);
-        return fixlenElements(data, p, end, visitor, size);
+        return bulkW == W_NONE ? fixlenElements(data, p, end, visitor, size)
+                               : bulkFloats(data, p, end, visitor, size);
     }
 
     /**
@@ -1207,6 +1235,61 @@ public final class IStream {
         inArray = false;
         state = S_IDLE;
         return p;
+    }
+
+    /**
+     * {@link #fixlenElements} into the destination of an accepted
+     * {@link Visitor#arrayBulk} offer: every whole element at hand is loaded in one go.
+     */
+    private int bulkFloats(byte[] data, int p, int end, Visitor visitor, int size) {
+        int at = bulkAt;
+        int left = arrayRemaining;
+        int n = Math.min(left, (end - p) / size);
+        if (size == 4) {
+            loadFp32(data, p, bulkF, at, n);
+        } else {
+            loadFp64(data, p, bulkD, at, n);
+        }
+        bulkAt = at + n;
+        p += n * size;
+        if (n < left) {
+            return spillFixlenArray(left - n, size, p);
+        }
+        arrayRemaining = 0;
+        inArray = false;
+        state = S_IDLE;
+        endBulk(visitor, id);
+        return p;
+    }
+
+    /**
+     * Load {@code n} elements from {@code p} on into {@code dst} at {@code at}. The
+     * caller has checked both ranges.
+     *
+     * <p>A buffer view is the only way Java offers to copy a {@code byte[]} into a
+     * {@code float[]} in one go. It holds no payload and costs the same for every length.
+     */
+    private static void loadFp32(byte[] data, int p, float[] dst, int at, int n) {
+        if (n >= COPY_MIN) {
+            ByteBuffer.wrap(data, p, n * 4).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                    .get(dst, at, n);
+            return;
+        }
+        for (int i = 0; i < n; i++) {
+            dst[at + i] = Float.intBitsToFloat((int) LE_INT.get(data, p + i * 4));
+        }
+    }
+
+    /** The {@code fp64} twin of {@link #loadFp32}. */
+    private static void loadFp64(byte[] data, int p, double[] dst, int at, int n) {
+        if (n >= COPY_MIN) {
+            ByteBuffer.wrap(data, p, n * 8).order(ByteOrder.LITTLE_ENDIAN).asDoubleBuffer()
+                    .get(dst, at, n);
+            return;
+        }
+        for (int i = 0; i < n; i++) {
+            dst[at + i] = Double.longBitsToDouble((long) LE_LONG.get(data, p + i * 8));
+        }
     }
 
     /** Element bytes spill past the buffer: arm the machine to accumulate from {@code p}. */
@@ -1252,8 +1335,7 @@ public final class IStream {
         inArray = true;
         if (emitBegin) {
             // emitBegin is false only for a fixlen array, whose kind is not settled
-            // until its fixlen_word: this is the integer-array path, the one the
-            // bulk offer covers.
+            // until its fixlen_word; arrayBeginFixlen makes the offer there.
             visitor.arrayBegin(id, arrayKind, c);
             armBulk(visitor, c);
         }
@@ -1262,12 +1344,32 @@ public final class IStream {
 
     /**
      * Announce a fixlen array now that its {@code fixlen_word} has been read and
-     * found format-valid: settle {@link #arrayKind} to the concrete subtype and
-     * fire {@link Visitor#arrayBegin} exactly once for the field.
+     * found format-valid: settle {@link #arrayKind} to the concrete subtype, fire
+     * {@link Visitor#arrayBegin} exactly once for the field and put the bulk offer to
+     * the visitor. The answers are judged as in {@link #armBulk}; only a
+     * {@code float[]} can take an fp32 array and only a {@code double[]} an fp64 one.
      */
-    private void arrayBeginFixlen(ArrayKind kind, Visitor visitor) {
+    private void arrayBeginFixlen(ArrayKind kind, Visitor visitor) throws SofabException {
         arrayKind = kind;
-        visitor.arrayBegin(id, kind, arrayRemaining);
+        int c = arrayRemaining;
+        visitor.arrayBegin(id, kind, c);
+        bulkW = W_NONE;
+        bulkAt = 0;
+        if (c == 0) {
+            return;
+        }
+        Object dst = visitor.arrayBulk(id, kind, c);
+        if (kind == ArrayKind.FP32) {
+            if (dst instanceof float[] a) {
+                requireRoom(a.length, c);
+                bulkF = a;
+                bulkW = W_FP32;
+            }
+        } else if (dst instanceof double[] a) {
+            requireRoom(a.length, c);
+            bulkD = a;
+            bulkW = W_FP64;
+        }
     }
 
     /**
@@ -1615,6 +1717,8 @@ public final class IStream {
         bulkS = null;
         bulkI = null;
         bulkL = null;
+        bulkF = null;
+        bulkD = null;
         bulkW = W_NONE;
         visitor.arrayBulkEnd(fieldId, n);
     }
@@ -1731,20 +1835,29 @@ public final class IStream {
      * case, with nothing left over to reject.
      */
     private void stepFixlenVal(int b, Visitor visitor) {
-        byte[] a = acc; // sized at construction (§6.6): nothing to allocate here
-        a[accLen++] = (byte) b;
+        acc |= (b & 0xFFL) << (accLen * 8);
+        accLen++;
         fixlenRemaining--;
         if (fixlenRemaining != 0) {
             return;
         }
 
-        // The carry buffer is a plain byte[], so the same little-endian views the
-        // one-shot path reads the wire with decode it here — one read each instead
-        // of a shift/or chain and a loop, and the two paths cannot drift.
+        long bits = acc;
+        acc = 0;
         if (fixlenSubtype == F_FP32) {
-            visitor.fp32(id, Float.intBitsToFloat((int) LE_INT.get(a, 0)));
+            float v = Float.intBitsToFloat((int) bits);
+            if (bulkW == W_NONE) {
+                visitor.fp32(id, v);
+            } else {
+                bulkF[bulkAt++] = v;
+            }
         } else {
-            visitor.fp64(id, Double.longBitsToDouble((long) LE_LONG.get(a, 0)));
+            double v = Double.longBitsToDouble(bits);
+            if (bulkW == W_NONE) {
+                visitor.fp64(id, v);
+            } else {
+                bulkD[bulkAt++] = v;
+            }
         }
 
         // Next array element (reuse the element size) or back to idle.
@@ -1758,6 +1871,7 @@ public final class IStream {
             inArray = false;
         }
         state = S_IDLE;
+        endBulkIfArrayOver(visitor);
     }
 
     /**
