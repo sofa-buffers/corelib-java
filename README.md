@@ -17,14 +17,13 @@
 [GitHub repository](https://github.com/sofa-buffers/corelib-java)
 
 A **dependency-free**, **allocation-light**, **streaming** Java implementation of
-the SofaBuffers (*Sofab*) serialization format — the runtime stream core, runnable
-anywhere a JVM does.
+the SofaBuffers (*Sofab*) serialization format. Messages of any size are written and
+read through small buffers, and the bytes are identical to every other SofaBuffers
+library.
 
-Like protobuf-java's `CodedInputStream` / `CodedOutputStream`, this library is
-driven by **generated code**: a schema-driven generator emits one class per message
-plus the `serialize` / `deserialize` pair that calls the primitives here. Decoding
-uses the **visitor pattern**, so a generated message is typically a single `switch`
-over the field id. The wire format is specified language-neutrally in the
+It is the runtime for **generated code**, like protobuf-java's `CodedInputStream` /
+`CodedOutputStream`: [`sofabgen`](https://github.com/sofa-buffers/generator) emits one
+class per message that calls the primitives here. The wire format is specified in the
 [SofaBuffers documentation](https://github.com/sofa-buffers/documentation).
 
 ### Package name
@@ -42,7 +41,7 @@ is the package `org.sofabuffers.sofab`.
 
 ### Requirements
 
-- **JDK 17+** (the build targets release 17; CI builds on JDK 17, 21 and 25).
+- **JDK 17+** (the build targets release 17; CI builds on JDK 17, 21, 25 and the newest release).
 
 ### Dependencies
 
@@ -54,14 +53,17 @@ is the package `org.sofabuffers.sofab`.
 
 | Goal | How |
 |------|-----|
-| No per-field allocation | State lives in caller-provided buffers plus small `OStream` / `IStream` objects. Scalars stay primitive (`long` / `double`) — no autoboxing on the hot path. |
-| No reflection, no runtime codegen | Pure method calls; the decoder pushes to a `Visitor` interface. Suitable for GraalVM native-image and locked-down runtimes. |
-| Streaming **out** | `OStream` writes into a small caller buffer and invokes a `FlushSink` whenever it fills, so a message can exceed the buffer — and even RAM. |
-| Streaming **in** | `IStream` accepts arbitrarily small chunks; a message may split across `feed` calls at any byte boundary, and large string / blob payloads arrive in pieces. `feed` **returns** the outcome for the bytes seen so far — `COMPLETE` at a field boundary, `INCOMPLETE` mid-field — so there is one place to read it and no finish/finalize step. `INCOMPLETE` is not an error: the decode suspends and resumes on the next chunk. A refusal travels on the error channel instead, under one of §6.3's three codes: malformed bytes throw `SofabException` (`INVALID_MSG`), well-formed bytes a receiver cap declines throw `LIMIT_EXCEEDED`, and a bulk destination too short for the count it was offered throws `ARGUMENT` (§6.6.3). All three are **terminal** — every further `feed` rethrows that same code without decoding; `reset()` starts the next one. |
-| Sparse sequence framing, still one pass | `writeSequenceBeginLazy` holds a sequence header back until a child field is actually written, so a sequence-typed **field** that receives no content is omitted rather than framed empty — decided in a single forward pass, with no sub-message buffering. Held-back ids are encoder state, not buffer content, so a tiny output buffer still produces the one-shot bytes. `writeSequenceEnd` drops such a sequence; `writeSequenceEndKeep` forces the frame out, and a wrapper-array **element** is always framed. The pending run grows on demand to the full `MAX_DEPTH` (255), so the output is canonical at every legal nesting depth. |
-| Reserve-offset | `new OStream(buf, offset)` leaves room at the front for a lower-layer protocol header, saving a copy. |
-| Explicit endianness | IEEE-754 values are written / read little-endian with explicit bit shifts, so behaviour is identical on every JVM. |
-| Generated-code friendly | Every `Visitor` method has a default no-op, so sinks override only what they need. |
+| Streaming **out** | `OStream` writes into a small caller buffer and calls a `FlushSink` whenever it fills, so a message can exceed the buffer, and even RAM. |
+| Streaming **in** | `IStream.feed` takes chunks of any size; a message may split at any byte. |
+| Cheap chunking | Only the field or array element cut by a chunk boundary takes the slower byte-wise path; the rest of the chunk is read at full speed. |
+| No unnecessary copies | Fields are written straight into your buffer; string and blob payloads are passed on as a range of the input chunk. |
+| No per-field allocation | State lives in caller buffers plus two small objects; scalars stay primitive (`long` / `double`). |
+| Small footprint | No runtime dependencies; one small object per direction. |
+| Type safety | One typed `write` method and one typed `Visitor` callback per field kind. |
+| No reflection, no runtime codegen | Plain method calls into a `Visitor`. Works with GraalVM native-image. |
+| Canonical output in one pass | `writeSequenceBeginLazy` holds a sequence header back until the sequence has content, without buffering the sub-message. |
+| Reserve-offset | `new OStream(buf, offset)` leaves room at the front for a protocol header, saving a copy. |
+| Cross-language compatibility | Floats are little-endian by explicit conversion; the shared conformance vectors run in the test suite. |
 
 ## Usage
 
@@ -86,9 +88,8 @@ int used = os.bytesUsed();            // bytes written to buf
 
 ### Serialize stream
 
-Give `OStream` a `FlushSink` and it writes into a small window, handing each full
-buffer to the sink and resuming at the buffer's start — so the message never has
-to fit in RAM. `out::write` on any `java.io.OutputStream` satisfies `FlushSink`:
+Give `OStream` a `FlushSink`: each full buffer goes to the sink, and writing resumes
+at the buffer's start. `out::write` of any `java.io.OutputStream` is a `FlushSink`:
 
 ```java
 import java.io.OutputStream;
@@ -102,10 +103,9 @@ for (int i = 0; i < 1000; i++)
 os.flush();                                         // push the tail
 ```
 
-A sink that *takes* the buffer instead of copying out of it — a zero-copy
-transport — must install a replacement with `bufferSet` before it returns; the
-cursor then starts at that installation's offset, which is how a sink reserves
-framing-header room in **every** flushed unit:
+A sink may also *take* the buffer, for example to hand it to a zero-copy transport. It
+then installs a replacement with `bufferSet` before it returns. The offset given there
+reserves header room in the next flushed unit:
 
 ```java
 byte[][] window = { fresh(16) };                    // fresh() reserves 3 header bytes
@@ -117,13 +117,20 @@ OStream os = new OStream(window[0], 3, (data, off, len) -> {
 self[0] = os;
 ```
 
-Returning **without** `bufferSet` means the sink copied: the same buffer stays
-active and writing resumes at offset 0.
+### Nested sequences
+
+Open a nested message with `writeSequenceBeginLazy(id)`. The closer depends on the
+position in the schema, not on the value:
+
+| Position | Closer | A sequence without content |
+|---|---|---|
+| `struct` / `union` field, array field | `writeSequenceEnd` | is not written |
+| `struct`, `union` or array **inside** an array | `writeSequenceEndKeep` | is written as an empty frame |
 
 ### Deserialize
 
-Decoding is push-based: implement a `Visitor` and override only the field kinds you
-care about (every method defaults to a no-op, so unknown fields are skipped).
+Implement a `Visitor` and override only the field kinds you need. Every method
+defaults to a no-op, so other fields are skipped.
 
 ```java
 import org.sofabuffers.sofab.IStream;
@@ -135,18 +142,23 @@ class My implements Visitor {
     @Override public void signed(int id, long v)   { if (id == 2) b = v; }
     // fp32(), fp64(), string(), blob(), arrayBegin(), sequenceBegin(), ... as needed
 }
-// fixlenBegin(id, subtype, total) announces a string/blob/float field at its
-// length word, before any payload byte, so a length bound can be rejected there.
 My sink = new My();
 new IStream().feed(buf, 0, used, sink);
 ```
 
+Hooks for generated code and for large fields:
+
+| `Visitor` method | Called |
+|---|---|
+| `fixlenBegin(id, subtype, total)` | at the length of a string, blob or float, before its payload |
+| `arrayBegin(id, kind, count)` | at the element count of an array, before its elements |
+| `arrayBulk(id, kind, count)` | for the destination array, which the decoder then fills without a call per element |
+
 ### Deserialize stream
 
-Because all parse state lives inside `IStream`, `feed` it whatever chunks arrive —
-even one byte at a time — and it resumes across boundaries. A `Visitor` receives
-string / blob payloads as one or more chunks tagged with the field `total` length
-and chunk `offset`, so a payload never needs to be held in one piece:
+`feed` an `IStream` whatever chunks arrive, down to one byte. String and blob payloads
+reach the `Visitor` in pieces, each with the field's `total` length and its own
+`offset`:
 
 ```java
 import java.io.InputStream;
@@ -166,26 +178,31 @@ while ((n = in.read(chunk)) != -1) {
 }
 ```
 
-**Chunking costs only what straddles.** Whenever a whole field is in hand the decoder
-advances a pointer straight over the buffer; only a field, array element or
-`fixlen_word` that would run past the end of the supplied bytes goes through the
-resumable byte-at-a-time machine, and the moment that one construct completes the
-rest of the chunk goes back to the bulk path — inside an array too, not just between
-fields. A boundary anywhere in a 100 000-element array therefore costs one element,
-not the 99 999 after it (`fp64` array in 4 KiB chunks: 31.6 → 0.9 ns/element).
+`feed` returns the outcome for the bytes so far, and there is no finish step:
+
+| Outcome | Meaning |
+|---|---|
+| `COMPLETE` | the bytes end at a field boundary |
+| `INCOMPLETE` | the bytes end inside a field or an open sequence; feed more, or treat it as truncation at the end of input |
+| `SofabException` with `INVALID_MSG` | malformed message |
+| `SofabException` with `LIMIT_EXCEEDED` | a [receiver limit](#receiver-limits) was exceeded |
+| `SofabException` with `ARGUMENT` | a destination from `arrayBulk` is too short |
+
+After an exception, every further `feed` throws the same error until `reset()`.
 
 ### Code generator
 
-The common real use is driving the runtime through **generated code**: `sofabgen`
-emits one class per message whose whole wire surface is the family-wide name set —
-`serialize(OStream)` writes the fields into a stream the caller owns, `byte[]
-encode()` wraps it over a `MAX_SIZE` buffer, `decode(byte[])` (and its
-status-returning sibling `tryDecode(byte[], out)`) wraps the decoder over one
-complete buffer, and `decoder()` hands back the streaming reader. The one-shot pair
-is a thin wrapper over the streaming one, so both produce identical bytes.
+`sofabgen --lang java` emits one class per message:
 
-A hand-written stand-in — the generator emits the visitor as its own class, folded
-into the message here for brevity — encoded, decoded, then decoded again in chunks:
+| Member | Purpose |
+|---|---|
+| `encode()` | the message as a `byte[]` |
+| `decode(byte[])` | the object from one complete buffer |
+| `tryDecode(byte[], out)` | the same, returning the `DecodeStatus` |
+| `serialize(OStream)` | streaming out: writes the fields into your stream |
+| `decoder()` | streaming in: a reader you `feed` chunks |
+
+A hand-written stand-in, with the visitor folded into the message for brevity:
 
 ```java
 import java.io.IOException;
@@ -247,337 +264,128 @@ for (byte b : wire) dec.feed(new byte[] { b }, 0, 1);
 Point streamed = dec.message();                 // streamed.x == 3, streamed.y == 4
 ```
 
-`feed` returns the outcome for the bytes seen so far — `COMPLETE` on a field
-boundary, `INCOMPLETE` mid-field — and that return is the only place to read it.
-Malformed bytes throw instead (`INVALID_MSG`, terminal), and so do well-formed bytes
-a receiver cap refuses (`LIMIT_EXCEEDED`, terminal in the same way).
-The top level has no end marker, so *the caller's* framing decides when the input is
-over; a still-`INCOMPLETE` status at that point is a truncated message. Give the
-encoder's `OStream` a `FlushSink` and the same `serialize` streams a message larger
-than the buffer.
-
 ### Generated-code support layer
 
-Generated code leans on a schema-agnostic support layer the corelib ships rather
-than emitting its own copy into every package: a `count`, a `maxlen` or a capacity
-is an argument, an element type is a type parameter.
+Public helpers that generated code calls from its `Visitor`. The codec itself never
+uses them.
 
-| symbol | what it is |
+| Symbol | Purpose |
 |---|---|
-| `Seq.placeElem` | place a wrapper array's decoded `string` or `blob` at the index its id names, filling the gaps omitted interior elements left with the shared element default; a repeated id replaces (MESSAGE_SPEC §5.1 / §7.4) |
-| `Seq.reserveElem` | reserve the slot a wrapper array's `struct`, `union` or nested-array element is routed into, one fresh element per slot from a factory; a re-opened id merges into the element its earlier fields built (§7.4) |
-| `Seq.reserveRow` / `reserveRowBytes` … `reserveRowDoubles` | place a matrix row at the index its id names, filling a gap with the empty row rather than shifting every later row down (MESSAGE_SPEC §5.1 / §7.4) |
-| `Seq.checkIndex` | the element-index bound each of the three reservations above takes, on its own — for the **length word** of a `string`/`blob` element, which has no reservation to ride and must be judged before the payload (§5.2). The `Bound` carries the schema `count` where the schema declares one (`Bound.schema`, `INVALID_MSG` at `id >= count`) and the receiver cap where it does not (`Bound.receiver`, `LIMIT_EXCEEDED`); either way the comparison happens here, before anything grows (§6.2.1, §7.2 item 8) |
-| `Seq.ensureCap` (one per primitive width) | the array-growth policy: double, stop at the announced count, and never allocate from a count the wire claimed but has not delivered |
-| `Seq.ARRAY_INIT_CAP`, `Seq.EMPTY_BYTES` … `EMPTY_DOUBLES` | the bounded first reservation, and the shared zero-length arrays a field initializer points at |
-| `Seq.reset` / `Seq.orEmpty` / `Seq.boolsToLongs` | re-arm a reused destination in place; absorb a null field on the encode side; the one boxed-to-primitive conversion `bool` still needs |
-| `PayloadAcc` | reassemble a `string` / `blob` payload split across feeds — a payload that arrives whole never touches its buffer, and the value never depends on where the split fell; the receiver cap on the announced length arrives as a `Bound` and is compared before the first chunk is taken (§6.2.1) |
-| `Utf8.decode` | validate a byte range and materialize it, in that order — the only order in which invalid UTF-8 can still be rejected (§6.4) |
-| `Sofab.invalid` | the carrier a `Visitor` rejects malformed input through, since a callback declares no checked exception; `IStream.feed` latches it as terminal like its own rejections and unwraps it, so the caller catches the checked `SofabException` |
-| `Sofab.limitExceeded` / `Sofab.argument` | the twin carrier for a receiver-limit refusal, which is latched as terminal too but under its own code, **never** as `INVALID`; and the carrier for a defect in the call, such as a bound the caller never stated |
-| `Bound.schema` / `Bound.receiver` / `Bound.SCHEMA_BOUNDED` | which of §6.2.1's two rules bounds one field, with its number and its verdict: the schema's own `count`/`maxlen` (`INVALID_MSG`), or the deployment's configured cap (`LIMIT_EXCEEDED`); `SCHEMA_BOUNDED` is the numberless statement for a payload whose `maxlen` the caller has already enforced |
-| `OStream.overScratch` / `copyOfBytesUsed` | a per-thread buffer for a one-shot `encode()`, so the worst case is allocated once per thread rather than once per call. The **size** stays with the caller (CORELIB_PLAN §5.1): generated code passes its own `MAX_SIZE` |
-
-These are ordinary public API, usable directly; they are simply shaped by what
-generated code needs.
+| `Seq.placeElem` | put a `string` or `blob` element at the index given by its id |
+| `Seq.reserveElem` | create the slot of a `struct`, `union` or nested-array element |
+| `Seq.reserveRow`, `reserveRowBytes` … `reserveRowDoubles` | create a matrix row |
+| `Seq.checkIndex` | check an element index without creating anything |
+| `Seq.ensureCap` | grow a primitive array as its elements arrive |
+| `Seq.ARRAY_INIT_CAP`, `Seq.EMPTY_BYTES` … `EMPTY_DOUBLES` | first array reservation, shared empty arrays |
+| `Seq.reset`, `Seq.orEmpty`, `Seq.boolsToLongs` | reuse a destination, treat `null` as empty, convert booleans for encoding |
+| `PayloadAcc` | join a `string` / `blob` payload that arrives in pieces |
+| `Utf8.decode` | validate UTF-8 bytes and build the `String` |
+| `Bound` | the limit for one field, see [Receiver limits](#receiver-limits) |
+| `Sofab.invalid`, `Sofab.limitExceeded`, `Sofab.argument` | reject a message from inside a `Visitor` callback |
+| `OStream.overScratch`, `copyOfBytesUsed` | a per-thread buffer for one-shot encoding |
 
 ### Receiver limits
 
-The library holds **no** receiver-side limit (CORELIB_PLAN §6.2.1). It defines no
-`max_dyn_string_len`, `max_dyn_blob_len` or `max_dyn_array_count`, no default for
-one, and no fallback: the numbers belong to generated code, which knows the schema
-and the target. `ID_MAX`, `ARRAY_MAX` and `MAX_DEPTH` are **format** ceilings —
-breaching one is `INVALID_MSG`, never `LIMIT_EXCEEDED`.
+The library has no built-in limits. The caller passes a `Bound` with each call that can
+grow memory:
 
-The **comparison** runs here, on the call generated code already makes at the point
-the limit guards:
-
-| the cap | the call that takes it | compared against |
+| `Bound` | Use for | Exceeding it |
 |---|---|---|
-| `max_dyn_string_len` | `PayloadAcc.string(…, bound)` | the announced `total`, before a byte is buffered |
-| `max_dyn_blob_len` | `PayloadAcc.blob(…, bound)` | the same |
-| `max_dyn_array_count` | `Seq.placeElem` / `reserveElem` / `reserveRow` / `reserveRow*(…, bound)`, and `Seq.checkIndex(…, bound)` at a `string`/`blob` element's length word | the element **index**, before anything is created and before the list grows |
+| `Bound.schema(n)` | the schema's `count` or `maxlen` | `INVALID_MSG` |
+| `Bound.receiver(n)` | the configured limit of a field without one in the schema | `LIMIT_EXCEEDED` |
+| `Bound.SCHEMA_BOUNDED` | a payload whose `maxlen` was already checked; `PayloadAcc` only | – |
 
-The same array calls take the schema `count` too, as `Bound.schema(count)`, and
-compare it in the same place: a `count` is a capacity, so `id >= count` is
-`INVALID_MSG` (MESSAGE_SPEC §7.1) and never `LIMIT_EXCEEDED`. One argument per
-field, so the schema bound and the cap are never both in force.
-
-A breach is `SofabError.LIMIT_EXCEEDED` — a policy rejection of well-formed bytes,
-never clamped into a shortened value and never the `INVALID` outcome. It is
-**terminal** (§6.3): the decode ends there, and every further `feed` repeats the
-rejection — the thrown exception, under that code — until `reset()`. A caller
-that passes a cap here does not also guard in front of the call: the rule has one
-implementation.
-
-`Bound` is what each of those calls takes, and it has exactly the two answers
-§6.2.1 admits, each carrying its own verdict — never one number with a reserved
-value for the second:
+`n` must be positive; a missing bound is an `ARGUMENT` error. Create each `Bound` once as
+a constant:
 
 ```java
 private static final Bound TAGS_CAP = Bound.receiver(MAX_DYN_ARRAY_COUNT);
 private static final Bound ROWS_COUNT = Bound.schema(8);
 
-Seq.reserveRow(rows, id, TAGS_CAP);    // schema declares no count: LIMIT_EXCEEDED at the cap
-Seq.reserveRow(rows, id, ROWS_COUNT);  // count: 8 — INVALID_MSG at id 8 and above
+Seq.reserveRow(rows, id, TAGS_CAP);    // no count in the schema
+Seq.reserveRow(rows, id, ROWS_COUNT);  // count: 8
 ```
 
-`Bound.receiver(n)` is the deployment's configured number for a schema-unbounded
-field. `Bound.schema(n)` is the schema's `count` (or `maxlen`), compared by the same
-call. `Bound.SCHEMA_BOUNDED` is the numberless statement for a `string`/`blob`
-whose `maxlen` the caller has already enforced at its length word, so `PayloadAcc`
-compares nothing; it cannot bound an array index, and every `Seq` reservation
-refuses it as `SofabError.ARGUMENT`.
-
-**A cap that was never stated is reported, not obeyed.** §6.2.1 admits "no unset
-state and no unlimited mode" and forbids reading an omitted argument as *unlimited*,
-so there is no numeric value that means "the schema bounds this" and nothing to
-default to: `Bound.receiver` and `Bound.schema` refuse `0` (Java's unassigned field)
-and every negative (the sentinel this shape replaced), and a `null` bound is
-`SofabError.ARGUMENT` — a defect in the **call**, not `LIMIT_EXCEEDED`, which would
-promise a limit to raise that was never configured (§6.3). `ARRAY_MAX` is a format
-ceiling and is not available as a fallback either.
-
-Build each `Bound` once, into a `static final`: they are constants of the
-deployment or the schema, so nothing is allocated per call or per message.
-
-Two checks stay in generated code, because no call into this library carries them:
-a **native array count** (`new int[count]` is written straight into the field) and
-a matrix **row's own element count**.
+| sofabgen option | Checked in |
+|---|---|
+| `max_dyn_string_len` | `PayloadAcc.string` |
+| `max_dyn_blob_len` | `PayloadAcc.blob` |
+| `max_dyn_array_count` | `Seq.placeElem`, `reserveElem`, `reserveRow…`, `checkIndex`; generated code for the element count of a numeric array or matrix row |
 
 ## Memory handling
 
-**No wire value decides an allocation in the codec.** `OStream` and `IStream`
-allocate exactly once, in their constructors: the object itself and its
-fixed-size working state — the eight-byte carry for a float split across
-feeds, and the `MAX_DEPTH`-wide run of held-back sequence headers (1032 bytes per
-encoder). Every size comes from a constant of the format, never from a count or
-a length on the wire. After construction `write`, `feed` and `flush` allocate
-nothing, with the one exception below, and there is no library-owned accumulator for a chunk-straddling
-field: each piece is passed through to the visitor as it arrives.
-`AllocationFreeTest` measures it. Holding one encoder or decoder and re-arming it
-with `reset` costs that construction once instead of once per message; the
-one-shot `OStream.overScratch` helper already keeps one per thread.
+| Buffer | Owner | Must stay valid |
+|---|---|---|
+| Output `byte[]` | caller | until the message is read or flushed |
+| Bytes handed to a `FlushSink` | caller | until the sink returns; copy them, or take the buffer |
+| Input chunk | caller | during the `feed` call |
+| `string` / `blob` piece in a callback | caller (a range of the input chunk) | until the callback returns; copy what you keep |
+| Destination from `arrayBulk` | caller | until the array is complete |
 
-The exception is two buffer views (a `ByteBuffer` and the `FloatBuffer` or
-`DoubleBuffer` over it, about 110 bytes together) per long float array, because Java
-copies between a `byte[]` and a `float[]` or `double[]` in one go only through them:
+- **Output buffer.** The library never allocates or grows it. Without a sink, a full
+  buffer raises `BUFFER_FULL`. A sink only ever receives memory inside the installed
+  buffer.
+- **`MIN_OUTPUT_BUFFER` is `1`** (`Sofab.MIN_OUTPUT_BUFFER`). It applies to
+  `buf.length - offset` of a buffer installed with a sink; a smaller one is refused with
+  an `IllegalArgumentException` at the constructor or `bufferSet`. Without a sink there is
+  no minimum.
+- **Offset.** It applies to one installation. After a flush without `bufferSet`, writing
+  resumes at offset 0 of the same buffer.
+- **Scratch bytes.** The encoder may write up to seven bytes past `bytesUsed()`, inside
+  the buffer. Read only `[0, bytesUsed())`.
+- **No wire value decides an allocation in the codec.** `OStream` and `IStream` allocate
+  once, in their constructors: about 1 KB per encoder and a fixed state per decoder.
+  There is no library-owned buffer for a field cut by a chunk boundary. Use `reset` to
+  reuse them. Decoded values land in the fields of your `Visitor` or in the array it
+  returns from `arrayBulk`.
+- **The support layer allocates** on behalf of generated code: `Seq`, `PayloadAcc`,
+  `Utf8` and `OStream.overScratch`.
+
+The one allocation after construction is a pair of buffer views (about 110 bytes) per long
+float array:
 
 | Where | From |
 |---|---|
-| `OStream.writeArrayFp32` | 256 elements in one run |
-| `IStream`, fp32 or fp64 array taken through `Visitor.arrayBulk` | 64 elements per chunk |
+| `OStream.writeArrayFp32` | 256 elements |
+| `IStream`, float array taken through `arrayBulk` | 64 elements per chunk |
 
-The views hold no message bytes and cost the same for every length. The JIT often
-removes them altogether.
+Values the encoder does not write as they are:
 
-The storage every decoded field lands in comes from the caller — the destination
-a visitor hands back, or the visitor's own fields. The library ships a **static
-helper layer** beside the codec (`Seq`, `PayloadAcc`, `Utf8`, `OStream.overScratch`,
-listed under *Generated-code support layer* above): that layer **does** allocate,
-on the generated layer's behalf and with sizes the generated layer supplies, and
-it is not part of the codec.
-
-- **Encode (`OStream`).** The caller owns and sizes the output `byte[]`; the encoder
-  writes straight in with an advancing cursor and **never grows it**. When the buffer
-  fills, a `FlushSink` (if set) receives the bytes and writing resumes at the start
-  of the *same* buffer — so a message can exceed the buffer or RAM; with no sink, a
-  full buffer raises `BUFFER_FULL`. The sink's array is reused after the call
-  returns, so a sink that keeps the bytes must copy them — **or take the buffer**
-  and install a replacement with `bufferSet(buf, offset)` before returning.
-  **The start offset belongs to the installation, not to the buffer**: return
-  without `bufferSet` and the encoder resumes at offset 0 in the still-active
-  buffer; install one and it resumes at *that* call's offset, so a sink that wants
-  framing-header room in *every* unit re-arms it on each flush. **`MIN_OUTPUT_BUFFER`
-  is `1`** (`Sofab.MIN_OUTPUT_BUFFER`): the encoder splits every atomic unit — no
-  varint, string run or array element has to land contiguously — so one usable byte
-  is enough, and any size at or above it produces output byte-identical to the
-  one-shot path. **It binds a buffer installed *with* a sink**, at construction and
-  at every `bufferSet`, both of which reject a buffer with
-  `buf.length - offset < MIN_OUTPUT_BUFFER` — an `IllegalArgumentException` raised
-  where the buffer is handed over, never partway through a message. A buffer installed **without** a sink is subject to no minimum: it either
-  holds the message or raises `BUFFER_FULL`, and sizing from the generated
-  `MAX_SIZE` stays exact. **A sink is only ever handed memory inside the installed
-  buffer** — the `data` argument is that array itself and `[offset, offset+length)`
-  a range within it. A long payload is never passed through straight from the
-  caller's own array, whatever its size. The encoder may leave up to **seven scratch bytes** in the
-  buffer just past the write position; they are never part of the message, sit
-  strictly between `bytesUsed()` and the end of the buffer, are overwritten by the
-  next write, and are never flushed — read back only `[0, bytesUsed())`. Bytes
-  before the starting `offset` reserved for a lower-layer header are never touched,
-  and a buffer with fewer than ten bytes free sees no scratch writes at all.
-  (`writeString` encodes UTF-8 **directly into the buffer**, with no intermediate
-  `byte[]`.) String encoding is **always strict** UTF-8: a `String` is a Unicode
-  string type, so the only value it cannot represent as well-formed UTF-8 is an
-  unpaired UTF-16 surrogate, and `writeString` rejects such a string with
-  `SofabException` (`ARGUMENT`) **before** emitting any bytes, never lossily
-  substituting a replacement character. There is no strict mode to toggle.
-  `writeString(id, text, maxlen)` adds the caller's byte bound: a string that
-  encodes to more than `maxlen` UTF-8 bytes is refused the same way (`ARGUMENT`,
-  before any byte), measured in the pass that already computes the length, so a
-  bounded write costs no second pass and no allocation. Generated code passes the
-  schema's `maxlen` there; the library holds no bound of its own. The
-  byte-container entry point `writeFixlen(id, data, from, length,
-  FixlenType.STRING)` takes raw bytes, so it validates that range with `Utf8.valid`
-  and refuses a malformed payload with `ARGUMENT`, again before a byte is written.
-  `FixlenType.BLOB` is the type for opaque bytes and is never validated. On the
-  decode side the check lives in generated code and is the **same validator**: once
-  the declared payload is complete, generated code runs `Utf8.valid` over the
-  assembled bytes and raises `INVALID_MSG` if they are malformed. The corelib itself
-  never validates a payload it only streams, so a *skipped* string is a pure length
-  jump with no per-byte work.
-- **`NaN` has one encoding.** Every `NaN`, whatever its sign or payload, is written as
-  `0x7FC00000` (`fp32`) or `0x7FF8000000000000` (`fp64`) by `writeFp32` / `writeFp64`,
-  for each element of a float array, and for float bytes handed to `writeFixlen`. Every
-  other value keeps its exact bits, `-0.0` and the infinities included. The decoder
-  accepts every `NaN` pattern and delivers a `NaN`.
-- **Decode (`IStream` + `Visitor`).** The caller owns the input bytes, and must keep
-  them alive only **for the duration of the `feed` call**: `feed` runs a cursor over
-  the array and copies nothing out of it, so the moment it returns the caller may
-  reuse, overwrite or drop that chunk. **Nothing outlives the callback.** Values
-  reach the caller by the second of the two routes the format allows — passed
-  *through* the callback rather than written into storage the library holds: scalars
-  and floats **by value** (`long` / `double`), strings and blobs as a **window**
-  (`data`, `chunkOffset`, `chunkLength`) into the caller's own array, valid **only
-  until the callback returns** — no `String` or fresh `byte[]` is constructed, so a
-  visitor that retains bytes copies the range itself. This holds on the one-shot
-  path exactly as on the streaming one: there is no position to read a payload back
-  from afterwards, and no value that stays valid until the next `feed`. `FixlenType` travels **outwards only**:
-  the writers take one of its constants and `raw()` turns it into the wire tag, while
-  the decoder narrows an incoming tag itself — rejecting the reserved values
-  `0x4..0x7` in the single check that every site reading a `fixlen_word` runs — and
-  hands the visitor the matching constant.
-- **The one route that *is* storage** is `Visitor.arrayBulk` (CORELIB_PLAN §6.6.3):
-  an integer array's elements are written straight into a destination the visitor
-  hands back, after being told the announced count. Return `null` — or anything the
-  decoder cannot fill — and the offer is **declined**: nothing was handed over, so
-  the elements arrive one at a time as before. Hand back a
-  `byte[]` / `short[]` / `int[]` / `long[]` **shorter than that count** and it is
-  **refused** with `SofabException` (`ARGUMENT`), never grown and never part-filled.
-  The mistake is in the call, so it is neither `INVALID_MSG` (the message is
-  well-formed and decodes for a caller who sizes the destination right) nor
-  `LIMIT_EXCEEDED` (which would name a receiver cap nobody configured) — §6.3's
-  three ways a value can be refused, one code each. Like those two the refusal is
-  **terminal**: every further `feed` rethrows `ARGUMENT` without decoding, and
-  `reset()` starts the next message. Falling back to per-element delivery instead
-  would be silent data loss, since a visitor that overrides only `arrayBulk` has a
-  no-op inherited for every other callback.
+- **Strings** are always checked. An unpaired surrogate, or more UTF-8 bytes than the
+  `maxlen` of `writeString(id, text, maxlen)`, raises `ARGUMENT` before anything is
+  written. So does invalid UTF-8 in `writeFixlen(…, FixlenType.STRING)`.
+- **NaN** is always written as `0x7FC00000` (`fp32`) or `0x7FF8000000000000` (`fp64`). Its
+  sign and payload are lost.
 
 ## Build & test
 
 ```bash
-mvn -B verify          # compile, run the JUnit suite, and produce JaCoCo coverage
+mvn -B verify          # compile, run all tests, write the JaCoCo report
 mvn -B test            # tests only
 ```
 
-`verify` runs every suite — including the shared conformance vectors from
-`assets/` — and writes a JaCoCo report to `target/site/jacoco/`; CI publishes that
-report as the coverage and branches badges above. The suites live in
-`src/test/java/org/sofabuffers/sofab/`.
-
-The conformance run prints one line saying how much of the shared suite it
-executed — `[test_vectors] <n> vectors, <n> gated out by requires, <n> carrying
-skip_ids; <n> checks executed` — so the run is comparable with the other ports'
-runners rather than only self-reported green.
-
-`SequenceGrowthTest` runs the shared file's third top-level block (CORELIB_PLAN
-§7.2 item 8). A wrapper array carries no element count, so its length is *highest
-present id + 1* and the container grows as elements arrive — in the static helper
-layer (`Seq`), never in the codec. Two ports that grow differently emit identical
-bytes, so those cases are keyed by a delivery sequence of element ids instead: the
-port builds the message itself and asserts the resulting container length and
-outcome. The struct cases run through `Seq.reserveRow`, which is where the element
-index meets its `Bound`.
-
-`HeaderLimitsTest` runs the file's fourth block, the header-ceiling cases
-(CORELIB_PLAN §6.2.1 / §6.3). Each is a header that *declares* a length or a count
-and then ends, with no payload behind it: the ceiling is decided at that word,
-before the payload is asked for, so the answer is the ceiling's and it is terminal
-— a further feed re-raises rather than resuming. Which ceiling speaks is the
-subject, and the two give opposite answers on the same bytes: a schema `maxlen`
-makes them `INVALID_MSG`, a §6.2.1 receiver cap makes them `LIMIT_EXCEEDED`. The
-reader applies the case's ceiling at `Visitor.fixlenBegin`, through
-`PayloadAcc.checkStringLength` / `checkBlobLength`, as generated code does; an
-array's count has no library helper, so the reader states that rule out of the same
-`Bound`. Every rejection is paired with an in-cap control, which is carried through
-to `COMPLETE`, so the block cannot be passed by rejecting every short read — and
-`liftingTheReceiverCapsFallsBackToIncomplete` replays the rejections with the caps
-lifted to show the verdicts came from the ceiling.
-
-`BooleanTolerantTest` runs the file's fifth block, `boolean_tolerant` (CORELIB_PLAN
-§4.4). A boolean has no wire type of its own — it is an unsigned varint — and §4.4
-is *canonical on encode, tolerant on decode*: an encoder must write `true` as `1`,
-while a decoder must read **every** value other than `0` as `true`, normalize it
-away, and re-encode it as `1`. Those bytes can only come from a foreign encoder, so
-the block is hand-authored rather than replayed out of a vector's `fields`, and each
-case is decoded **and** re-encoded: the outcome alone would still pass a decoder
-that masked `256` to eight bits and answered `false`, or one that kept the raw `2`.
-This decoder has no boolean callback — the value arrives whole through
-`Visitor.unsigned` and the zero test is the receiver's, as generated code writes it
-— so the library's half is to deliver the varint undamaged on both decode surfaces,
-and to emit `0`/`1` through `writeBoolean` and the `Seq.boolsToLongs` bridge. The
-array cases are read through a `long[]`, never a narrower bulk destination: an
-`arrayBulk` destination's width *is* a bound, which is right for an integer array
-and exactly what a boolean, having no width bound, may not be read through.
+The tests are in `src/test/java/org/sofabuffers/sofab/` and include the shared
+conformance vectors from `assets/`; the run prints how many vectors and checks it
+executed. The coverage report is written to `target/site/jacoco/`.
 
 ### Feature flags
 
-**None** — the build always ships the full format.
+None. The build always contains the full format.
 
 ## Benchmarks
 
-Three runnable tools mirror the other ports' `perf`, `bench` and
-`run_callgrind.sh` tooling — same workloads and output format, so results are
-comparable across languages:
-
 ```bash
-mvn -q compile exec:java -Dexec.mainClass=org.sofabuffers.sofab.bench.Perf   # per-op cost
-mvn -q compile exec:java -Dexec.mainClass=org.sofabuffers.sofab.bench.Bench  # throughput (MB/s)
-bash bench/run_callgrind.sh                                                  # instructions/op
+mvn -q compile exec:java -Dexec.mainClass=org.sofabuffers.sofab.bench.Perf   # CPU time per operation
+mvn -q compile exec:java -Dexec.mainClass=org.sofabuffers.sofab.bench.Bench  # throughput in MB/s
+bash bench/run_callgrind.sh                                                  # instructions per operation (needs valgrind)
 ```
 
-The workload set is the family's, defined once in
-`src/main/java/org/sofabuffers/sofab/bench/Workloads.java` and driven by all three
-tools: a 1000-element `u64` array, a small mixed `typical` message, an unbounded
-**1 MB `blob`** encoded both one-shot and streamed through a 4096-byte buffer with
-a flush sink (and decoded from 4096-byte chunks), and a **`composite`** message
-holding what the flat datasets never reach — a wrapper array with a header per
-element, 320 bytes of non-ASCII UTF-8, nesting at depth 3, a field equal to its
-default that the encoder must *not* write, and a two-byte field header. The encoded
-sizes are cross-port parity checks: 170 bytes for the `perf` message, 1,000,005 for
-the blob and 956 for the composite.
+Workloads and output format are the same for every SofaBuffers library
+([BENCH_SPEC](https://github.com/sofa-buffers/documentation/blob/main/BENCH_SPEC.md)).
+The instruction counts do not depend on the machine's speed; the other two do.
 
-`Perf` reports thread-CPU-time ns/op (the JVM exposes no portable cycle counter; run
-`bench/run_callgrind.sh` for a CPU-speed-independent number). `Bench` reports encode
-/ decode throughput in MB/s over a ~1 s CPU-time loop per workload.
-`bench/run_callgrind.sh` (needs `valgrind`, which the `.devcontainer/` image
-installs) reports **instructions retired per op** (Ir/op) under Callgrind —
-deterministic and independent of clock speed and scheduler, so the numbers compare
-across machines and against the sibling ports. Each workload gets a JVM of its own
-and is run at two rep counts and subtracted, which cancels JVM startup, class
-loading and JIT cost.
+- The `blob 1MB` rows mostly measure memory bandwidth. Compare them with each other only.
+- The instruction count of `encode: blob 1MB one-shot` is higher than that of the
+  streamed row because the JVM copies to an unaligned address byte by byte.
 
-**Read the two `blob 1MB` encode rows against each other, not against the rest.**
-Five of that message's bytes are metadata and a million are payload, so its MB/s is
-this machine's memory bandwidth rather than a statement about the library — and the
-streamed row can even edge ahead of the one-shot one, because a 4 KiB window stays in
-L1 while a one-shot encode writes a megabyte out to memory. The instruction counts
-need the same care: the gap between the two is the JVM's array-copy strategy, not
-the flush path. The one-shot message's payload starts at offset 5 — its own
-header — and for a destination that is not 8-byte aligned the JIT's copy stub
-costs about one instruction per byte, while the streamed row copies into a fresh
-window at offset 0.
-
-One process, ten workloads: that costs the `decode: composite skip-all` row too.
-It shares a JVM with `decode: composite`, so the visitor call sites inside
-`IStream` see both sinks and neither row runs monomorphic — what not-decoding is
-worth shows up in Ir/op, where each workload gets its own JVM, and not in the
-MB/s pair.
-
-Measured figures are not reproduced here — they belong to the cross-language
-benchmark arena, which runs every port on one host under one methodology. This
-section says how to obtain them, not what they came out as.
-
-The exact workloads, timing rules and output grammar are specified in
-the [SofaBuffers documentation](https://github.com/sofa-buffers/documentation);
-`BenchSpecTest` holds the tools to them.
+Results for all languages are in the [arena](https://github.com/sofa-buffers/arena).
