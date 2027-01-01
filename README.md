@@ -368,6 +368,8 @@ The tests are in `src/test/java/org/sofabuffers/sofab/` and include the shared
 conformance vectors from `assets/`; the run prints how many vectors and checks it
 executed. The coverage report is written to `target/site/jacoco/`.
 
+CI also runs the tests on a big-endian machine (s390x, emulated).
+
 ### Feature flags
 
 None. The build always contains the full format.
