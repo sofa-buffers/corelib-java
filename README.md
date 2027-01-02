@@ -276,6 +276,7 @@ uses them.
 | `Seq.reserveRow`, `reserveRowBytes` … `reserveRowDoubles` | create a matrix row |
 | `Seq.checkIndex` | check an element index without creating anything |
 | `Seq.ensureCap` | grow a primitive array as its elements arrive |
+| `Seq.rowsEqual` | compare two arrays of arrays (or of blobs) row by row, with a comparison you pass |
 | `Seq.ARRAY_INIT_CAP`, `Seq.EMPTY_BYTES` … `EMPTY_DOUBLES` | first array reservation, shared empty arrays |
 | `Seq.reset`, `Seq.orEmpty`, `Seq.boolsToLongs` | reuse a destination, treat `null` as empty, convert booleans for encoding |
 | `PayloadAcc` | join a `string` / `blob` payload that arrives in pieces |

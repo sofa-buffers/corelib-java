@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 
 /**
@@ -19,7 +20,7 @@ import java.util.function.Supplier;
  * <p>Nothing here touches the wire. These are the operations a generated message
  * class performs <em>around</em> a {@link Visitor} callback: put an element at the
  * index its id names, grow a primitive array as elements actually arrive, re-arm a
- * reused destination. Their code has the same shape for every schema — a
+ * reused destination — and, before encoding, read or compare such a field. Their code has the same shape for every schema — a
  * {@code count}, a {@code maxlen} or a capacity arrives as an argument and an
  * element type as a type parameter — which is why they live in the corelib rather
  * than being emitted, rationale and all, into every generated package
@@ -763,6 +764,43 @@ public final class Seq {
             return a;
         }
         return Arrays.copyOf(a, grownTo(a.length, i, cap));
+    }
+
+    /**
+     * Whether an array whose elements are arrays themselves (or blobs) equals
+     * another: same length, and {@code same} true for every pair of rows.
+     *
+     * <p>The comparison a generated encoder makes between such a field and its
+     * declared default (MESSAGE_SPEC §2). {@link List#equals} cannot make it for
+     * primitive rows: it compares two arrays as objects, so two rows with the same
+     * content differ. What compares two rows depends on the element type, so the
+     * caller passes it: {@code Arrays::equals} for a {@code byte[]} or any other
+     * primitive row, {@code List::equals} for a row of strings or booleans, and for
+     * a third level a lambda that calls this method again. Nothing is compared when
+     * the lengths differ, and no row after the first difference.
+     *
+     * <p>The encoder writes a null row as an empty one. Where a row may be null, the
+     * comparison has to treat the two alike, for example
+     * {@code (x, y) -> Seq.orEmpty(x).equals(y)}.
+     *
+     * @param <A>  the row type of the field
+     * @param <B>  the row type of the default
+     * @param a    the field
+     * @param b    the default
+     * @param same whether two rows are equal
+     * @return whether the two arrays hold the same rows
+     */
+    public static <A, B> boolean rowsEqual(List<A> a, List<B> b, BiPredicate<? super A, ? super B> same) {
+        int n = a.size();
+        if (n != b.size()) {
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            if (!same.test(a.get(i), b.get(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
